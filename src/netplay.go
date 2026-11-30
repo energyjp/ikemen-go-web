@@ -167,8 +167,10 @@ func (nb *NetBuffer) reset(time int32) {
 // Store the local player's virtual controller state for sending
 func (nb *NetBuffer) writeNetBuffer(in int) {
 	if nb.inpT-nb.curT < NETBUF_NUM_FRAMES {
-		nb.buf[nb.inpT&(NETBUF_NUM_FRAMES-1)] = sys.participantFrame(in)
+		frame := sys.participantFrame(in)
+		nb.buf[nb.inpT&(NETBUF_NUM_FRAMES-1)] = frame
 		nb.inpT++
+		sys.consumeMenuEvents(frame)
 	}
 }
 

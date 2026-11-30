@@ -178,8 +178,7 @@ type SystemStateVars struct {
 	menuFocus           int // device that alone drives menus, e.g. while side select edits its setup
 	uiGlyphDevice       int // last accepted menu input
 	uiConsumeInputFrame int32
-	uiRepeatToken       string
-	uiRepeatController  int
+	uiRepeatTokens      []menuPress
 	uiRepeatFrame       int32
 	menuChannels        [MaxPlayerNo]MenuChannel
 	sessionSetups       map[int]SessionSetup // Button Setup of each netplay or replay channel
@@ -245,7 +244,6 @@ var sys = System{
 		cam:                 *newCamera(),
 		keyInput:            KeyUnknown,
 		lastInputController: -1,
-		uiRepeatController:  -1,
 	},
 }
 
@@ -1317,7 +1315,7 @@ func (s *System) renderFrame() {
 	}
 
 	x, y, scl := s.cam.Pos[0], s.cam.Pos[1], s.cam.Scale/s.cam.BaseScale()
-	dx, dy, dscl := s.zoom.computeCamera(x, y, scl)
+	dx, dy, dscl := s.zoom.drawCamera(x, y, scl)
 	// Menu bezels are already drawn when the frame begins.
 	if !s.motif.Bezel.Menus || !s.motif.bezelActive() {
 		if s.shouldComposeFullResolution() || s.motif.bezelActive() {
@@ -1350,7 +1348,11 @@ func (s *System) renderFrame() {
 
 func (s *System) update() bool {
 	s.frameCounter++
+	return s.presentFrame()
+}
 
+// Like update, but rollback advances frameCounter in simulateFrame.
+func (s *System) presentFrame() bool {
 	// preMatchTime normally follows the local UI clock until gameplay begins.
 	// Preserve the synchronized prematch time while rollback waits for its first frame.
 	// A watcher's match counts too: it has no NetConnection, and its
@@ -1694,8 +1696,9 @@ func (s *System) participantFrame(n int) VirtualFrame {
 		return f
 	}
 	if s.gameRunning && (s.netMenuEscape || s.netMenuEscapeHeld || s.netMenuCapture) {
+		// Esc and a finished capture stay pending until the frame is
+		// accepted (consumeMenuEvents): a rejected rollback frame is retried.
 		m := menuFrame{escape: s.netMenuEscape || s.netMenuEscapeHeld, capture: s.netMenuCapture}
-		s.netMenuEscape, s.netMenuCapture = false, false
 		return m.encode()
 	}
 	if !s.mouse.enabled() || !s.mouse.active {
@@ -1709,6 +1712,19 @@ func (s *System) participantFrame(n int) VirtualFrame {
 		return s.mousePacket
 	}
 	return s.mouse.packet(s.menuChannels[nc.locIn].mouse.generation, 0)
+}
+
+// Clears the one-shot menu events a sent frame carried. Called once the
+// frame is accepted for sending, so a rejected network frame keeps them
+// pending for the retry.
+func (s *System) consumeMenuEvents(frame VirtualFrame) {
+	in := decodeMenuFrame(frame)
+	if in.escape {
+		s.netMenuEscape = false
+	}
+	if in.capture {
+		s.netMenuCapture = false
+	}
 }
 
 // Whether inputs come from a netplay connection or a replay, the same on every peer.
@@ -2369,13 +2385,23 @@ func (s *System) uiControllerKey(controllerIdx int) int {
 	return controllerIdx
 }
 
-func (s *System) uiConsumeTokenThisFrame(controller int, tok string) bool {
-	if s.uiRepeatFrame == s.frameCounter && s.uiRepeatController == controller && s.uiRepeatToken == tok {
-		return true
+type menuPress struct {
+	controller int
+	token      string
+}
+
+func (s *System) uiConsumeTokenThisFrame(controller int, token string) bool {
+	if s.uiRepeatFrame != s.frameCounter {
+		s.uiRepeatFrame = s.frameCounter
+		s.uiRepeatTokens = nil
 	}
-	s.uiRepeatFrame = s.frameCounter
-	s.uiRepeatController = controller
-	s.uiRepeatToken = tok
+	for _, press := range s.uiRepeatTokens {
+		if press.controller == controller && strings.EqualFold(press.token, token) {
+			return true
+		}
+	}
+	// Rollback snapshots share this slice. Leave earlier presses intact.
+	s.uiRepeatTokens = append(slices.Clip(s.uiRepeatTokens), menuPress{controller, token})
 	return false
 }
 
@@ -3499,7 +3525,7 @@ func (s *System) clearAllSound() {
 
 // Remove the player's explods, projectiles and (optionally) helpers as well as stopping their sounds
 func (s *System) clearPlayerAssets(pn int, forceDestroy bool) {
-	s.matchStoryboards.clear(pn)
+	s.matchStoryboards.clear(pn, true)
 	if len(s.chars[pn]) > 0 {
 		// These aren't "assets" but we'll do it here
 		for _, c := range s.chars[pn] {
@@ -4127,6 +4153,8 @@ func (s *System) action() {
 		x = float32(math.Ceil(float64(x)*4-0.5) / 4)
 	}
 	s.cam.Update(scl, x, y)
+	// ScreenPos reads this, so it must be computed in logic, not when drawing.
+	s.zoom.computeCamera(s.cam.Pos[0], s.cam.Pos[1], s.cam.Scale/s.cam.BaseScale())
 	s.xmin = s.cam.ScreenPos[0] + s.cam.Offset[0] + s.screenleft()
 	s.xmax = s.cam.ScreenPos[0] + s.cam.Offset[0] + float32(s.gameWidth)/s.cam.Scale - s.screenright()
 	if s.xmin > s.xmax {
@@ -4948,7 +4976,15 @@ func (s *System) draw(x, y, scl float32) {
 		//}
 
 		// Draw the background fill
-		FillRect(s.scrrect, fcol, [2]int32{255, 0}, nil)
+		// Use the stage's fill color for the normally visible area and black for screen shakes
+		// If the stage's fill is also black (most common case) then we only need to fill once
+		stageRect := s.stage.overdrawClip(s.envShake.getOffset())
+		if fcol == 0 || stageRect != s.scrrect {
+			FillRect(s.scrrect, 0, [2]int32{255, 0}, nil)
+		}
+		if fcol != 0 && stageRect[3] > 0 {
+			FillRect(stageRect, fcol, [2]int32{255, 0}, nil)
+		}
 
 		// Draw stage elements with layerNo == -1
 		if !s.gsf(GSF_nobg) {
@@ -5697,7 +5733,7 @@ func (s *System) runNextRound() bool {
 			}
 			for i, p := range s.chars {
 				if len(p) > 0 {
-					if s.tmode[i&1] != TM_Turns || !s.effectiveLoss[i&1] {
+					if s.tmode[i&1] != TM_Turns || s.winTeam < 0 {
 						p[0].life = p[0].lifeMax
 					} else if p[0].life <= 0 {
 						p[0].life = 1
@@ -5754,10 +5790,9 @@ func (s *System) gameLogicSpeed() int32 {
 
 func (s *System) gameRenderSpeed() int {
 	var spd int32
-	if !s.gameRunning || s.motif.me.active || s.rollback.session != nil || s.replayFile != nil {
-		// Standalone Lua screens and the Lua-driven pause menu execute one
-		// complete update-and-draw frame per call. Rollback is also fixed at 60 Hz.
-		// TODO: Rollback should render at Framerate but sync at Gamespeed
+	if !s.gameRunning || s.motif.me.active || s.netplay() {
+		// Lua screens, netplay and replay playback use a 60 Hz input clock.
+		// TODO: Render between input frames at the configured framerate.
 		spd = 60
 	} else {
 		spd = int32(s.cfg.Video.Framerate)
@@ -5791,6 +5826,7 @@ func (s *System) isSpeculativeFrame() bool {
 type RoundStartBackup struct {
 	charBackup    [MaxPlayerNo][]Char
 	cgiBackup     [MaxPlayerNo]CharGlobalInfo
+	aiLevel       [MaxPlayerNo]float32
 	stageBackup   Stage
 	oldWins       [2]int32
 	oldDraws      int32
@@ -5860,6 +5896,7 @@ func (bk *RoundStartBackup) Save() {
 	// Match info
 	bk.oldWins, bk.oldDraws = sys.wins, sys.draws
 	bk.oldTeamLeader = sys.teamLeader
+	bk.aiLevel = sys.aiLevel
 
 	// Save last char ID so F4 won't keep incrementing helper ID's
 	bk.lastCharId = sys.lastCharId
@@ -5904,6 +5941,15 @@ func (bk *RoundStartBackup) Restore() {
 
 			// Restore shallow copy from backup
 			*c = *bkup
+
+			// Keep the controller in sync with the current AI.
+			if c.playerNo >= 0 && c.playerNo < len(sys.aiLevel) {
+				if sys.aiLevel[c.playerNo] == 0 {
+					c.controller = c.playerNo
+				} else {
+					c.controller = ^c.playerNo
+				}
+			}
 
 			// Restore live sounds
 			//c.soundChannels = liveSounds
@@ -8394,6 +8440,15 @@ func (z *ZoomEffect) update() {
 			z.reset()
 		}
 	}
+}
+
+// Camera for sys.draw(). An active zoom uses the result from the last logic frame.
+func (z *ZoomEffect) drawCamera(x, y, scl float32) (dx, dy, dscl float32) {
+	if !z.active {
+		z.resultPos, z.resultScale = [2]float32{x, y}, scl
+		return x, y, scl
+	}
+	return z.resultPos[0], z.resultPos[1], z.resultScale
 }
 
 // Compute the camera position and scale used for sys.draw()

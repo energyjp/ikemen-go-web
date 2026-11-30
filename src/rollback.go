@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"log"
 	"math"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strings"
@@ -117,7 +118,7 @@ func (rs *RollbackSystem) hijackRunMatch() bool {
 		sys.renderFrame()
 
 		//rs.session.loopTimer.usToWaitThisLoop()
-		running = sys.update()
+		running = sys.presentFrame()
 
 		if sys.esc || !running {
 			break
@@ -283,9 +284,9 @@ func (rs *RollbackSystem) runFrame() bool {
 
 	if !rs.inputSubmitted && rs.session.syncTest && rs.session.netTime == 0 {
 		if rs.session.config.DesyncTestAI {
-			buffer = getAIInputs(0)
+			buffer = rs.session.testAIInput(0)
 			ggpoerr = rs.session.backend.AddLocalInput(ggpo.PlayerHandle(0), buffer, len(buffer))
-			buffer = getAIInputs(1)
+			buffer = rs.session.testAIInput(1)
 			ggpoerr = rs.session.backend.AddLocalInput(ggpo.PlayerHandle(1), buffer, len(buffer))
 		} else {
 			buffer = rs.getInputs(0)
@@ -294,8 +295,12 @@ func (rs *RollbackSystem) runFrame() bool {
 			ggpoerr = rs.session.backend.AddLocalInput(ggpo.PlayerHandle(1), buffer, len(buffer))
 		}
 	} else if !rs.inputSubmitted {
-		buffer = rs.getInputs(0)
+		frame := sys.participantFrame(0)
+		buffer = frame.encode()
 		ggpoerr = rs.session.backend.AddLocalInput(rs.session.currentPlayerHandle, buffer, len(buffer))
+		if ggpoerr == nil {
+			sys.consumeMenuEvents(frame)
+		}
 	}
 
 	if ggpoerr == nil {
@@ -328,16 +333,7 @@ func (rs *RollbackSystem) runFrame() bool {
 			// Commit this frame to GGPO even if this frame exits gameplay.
 			keepRunning := rs.simulateFrame()
 
-			defer func() {
-				if re := recover(); re != nil {
-					if rs.session.config.DesyncTest {
-						rs.session.log.updateStateLogs()
-						rs.session.log.saveStateLogs()
-						panic("RaiseDesyncError")
-					}
-				}
-			}()
-
+			defer rs.session.reportAdvancePanic()
 			err := rs.session.backend.AdvanceFrame(rs.session.LiveChecksum())
 			rs.inputSubmitted = false
 			if err != nil {
@@ -360,70 +356,76 @@ func (rs *RollbackSystem) runFrame() bool {
 // Contains the logic for a single frame of the game
 // Called by both runFrame for speculative execution, and AdvanceFrame for confirmed execution
 func (rs *RollbackSystem) simulateFrame() bool {
+	// frameCounter is saved state, so replayed frames must advance it too.
+	defer func() { sys.frameCounter++ }()
 	sys.frameStepFlag = false
 
-	// If next round
-	if !sys.runNextRound() {
-		return false
-	}
-
-	// Update game state
-	sys.action()
-
-	// Update motif state
-	sys.uiAction()
-	if sys.motif.me.active && !rs.session.inRollback {
-		rs.menuUpdating = true
-		state := sys.captureAspectState()
-		if sys.motif.shouldScopeMotifAspect() {
-			state = sys.motifAspectState()
-		}
-		sys.withAspectState(state, func() { sys.motif.me.runLua(&sys.motif) })
-		rs.menuUpdating = false
-	}
-
-	// if rs.handleFlags() {
-	//	return true
-	// }
-
-	if !rs.updateEvents() {
-		return false
-	}
-
-	// Break if finished
-	if sys.fightLoopEnd && !sys.postMatchFlg {
-		return false
-	}
-
-	// Update system; break if update returns false (game ended)
-	//if !sys.update() {
-	//	return false
-	//}
-
-	// If end match selected from menu/end of attract mode match/etc
-	if sys.endMatch {
-		sys.esc = true
-		return false
-	} else if sys.esc {
-		sys.endMatch = sys.netConnection != nil
-		return false
-	}
-	return true
-}
-
-func (rs *RollbackSystem) updateEvents() bool {
-	if !sys.addFrameTime(sys.turbo) {
-		if !sys.eventUpdate() {
+	// Above 60 FPS game speed, one input can need more than one game tick.
+	for {
+		// If next round
+		if !sys.runNextRound() {
 			return false
 		}
-		return false
+
+		// Update game state
+		sys.action()
+
+		// Update motif state
+		sys.uiAction()
+		frameDone := sys.addFrameTime(sys.turbo)
+		if frameDone && sys.motif.me.active && !rs.session.inRollback {
+			rs.menuUpdating = true
+			state := sys.captureAspectState()
+			if sys.motif.shouldScopeMotifAspect() {
+				state = sys.motifAspectState()
+			}
+			sys.withAspectState(state, func() { sys.motif.me.runLua(&sys.motif) })
+			rs.menuUpdating = false
+		}
+
+		// Break if finished
+		if sys.fightLoopEnd && !sys.postMatchFlg {
+			return false
+		}
+
+		// If end match selected from menu/end of attract mode match/etc
+		if sys.endMatch {
+			sys.esc = true
+			return false
+		} else if sys.esc {
+			sys.endMatch = sys.netConnection != nil
+			return false
+		}
+
+		if frameDone {
+			return true
+		}
 	}
-	return true
 }
 
-// AI players read their own inputs locally, so they send an idle controller.
-func getAIInputs(player int) []byte {
-	return VirtualFrame{}.encode()
+// The offline AI desync test's buttons for one player, as a virtual frame:
+// each held engine button presses the first control its channel's Button
+// Setup binds to it, so the setup projects the frame back to those buttons.
+// Online, AI players read their own inputs locally and send nothing.
+func (rs *RollbackSession) testAIInput(player int) []byte {
+	buttons := rs.testAIButtons(player)
+	var f VirtualFrame
+	for i, controls := range sys.channelSetup(player) {
+		if buttons&(1<<uint(i)) == 0 || len(controls) == 0 {
+			continue
+		}
+		vc := controls[0]
+		if vc < 0 || vc >= VC_Count {
+			continue
+		}
+		if bit := virtualButtonBit[vc]; bit >= 0 {
+			f.Buttons |= 1 << uint(bit)
+		} else {
+			a := virtualControlAxis[vc]
+			f.Axes[a[0]] = int8(127 * int32(a[1]))
+		}
+	}
+	return f.encode()
 }
 
 func readI16(b []byte) int16 {
@@ -606,6 +608,8 @@ type RollbackSession struct {
 	remotePlayerHandle  ggpo.PlayerHandle
 	loopTimer           LoopTimer
 	config              RollbackProperties
+	testAI              [2]AiInput
+	testRandom          *rand.Rand
 	log                 RollbackLogger
 	timestamp           string
 	checksumHistory     []checksumSnap
@@ -826,16 +830,7 @@ func (r *RollbackSession) AdvanceFrame(flags int) {
 		}
 		// As in runFrame(): commit rollback re-simulated frames to GGPO even if this frame exits gameplay.
 		_ = sys.rollback.simulateFrame()
-		defer func() {
-			if re := recover(); re != nil {
-				if r.config.DesyncTest {
-					r.log.updateStateLogs()
-					r.log.saveStateLogs()
-					panic("RaiseDesyncError")
-				}
-			}
-		}()
-
+		defer r.reportAdvancePanic()
 		// Notify GGPO that frame has advanced
 		err := r.backend.AdvanceFrame(r.LiveChecksum())
 		if err != nil {
@@ -945,6 +940,24 @@ func (r *RollbackSession) matchGone() {
 	fmt.Println("MatchGone: the page dropped the match")
 	log.Printf("Rollback: the other player left; the match ends here")
 	sys.endMatch = true
+}
+
+// Generate the offline test inputs without advancing the match's random state.
+func (rs *RollbackSession) testAIButtons(player int) uint16 {
+	if rs.testRandom == nil {
+		rs.testRandom = rand.New(rand.NewPCG(uint64(uint32(sys.randseed)), 1))
+	}
+	ai := &rs.testAI[player]
+	ai.update(float32(sys.cfg.Options.Difficulty), func(min, max int32) int32 {
+		return min + rs.testRandom.Int32N(max-min+1)
+	})
+	var buttons uint16
+	for i, down := range ai.Buttons() {
+		if down {
+			buttons |= 1 << uint(i)
+		}
+	}
+	return buttons
 }
 
 func NewRollbackSession(config RollbackProperties) RollbackSession {
@@ -1265,6 +1278,17 @@ func formatInputSnap(sn *checksumSnap) string {
 	s += fmt.Sprintf("me=%v st=%d nd=%d rm=%v\n", sn.meActive, sn.meState, sn.meNetDelay, sn.meRematch)
 	s += fmt.Sprintf("paused=%v post=%v vs=%d %d/%d", sn.paused, sn.postMatch, sn.vsMatches, sn.vsWins[0], sn.vsWins[1])
 	return s
+}
+
+// Keep the original GGPO error after saving any requested state logs.
+func (rs *RollbackSession) reportAdvancePanic() {
+	if failure := recover(); failure != nil {
+		if rs.config.DesyncTest {
+			rs.log.updateStateLogs()
+			rs.log.saveStateLogs()
+		}
+		panic(failure)
+	}
 }
 
 func (rs *RollbackSession) LiveChecksum() uint32 {
